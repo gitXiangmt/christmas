@@ -1424,6 +1424,7 @@
         targetZoom: 1.0,
         topperBoost: 0,
         activePhotoIndex: -1,
+        hasShownLetterOnGrab: false,
         musicOn: false,
         trackIndex: 0,
         cameraOn: false
@@ -2641,6 +2642,11 @@
       btnScatter.addEventListener('click', () => { closePhoto(); setMode('scatter'); });
       btnGrab.addEventListener('click', () => {
         if (state.mode !== 'scatter') setMode('scatter');
+        if (!state.hasShownLetterOnGrab) {
+          state.hasShownLetterOnGrab = true;
+          openLetter();
+          return;
+        }
         const next = state.activePhotoIndex === -1 ? Math.floor(Math.random() * state.photos.length) : state.activePhotoIndex + 1;
         openPhoto(next);
       });
@@ -3048,7 +3054,10 @@
         const now = Date.now();
         if (gestureFrames === 4) {
           if (detected === 'scatter') {
-            if (state.activePhotoIndex !== -1) {
+            if (letterModal.classList.contains('open')) {
+              camStatus.textContent = '🖐️ 张掌 · 收起信件';
+              letterModal.classList.remove('open');
+            } else if (state.activePhotoIndex !== -1) {
               camStatus.textContent = '🖐️ 张掌 · 放回照片';
               closePhoto();
             } else {
@@ -3057,16 +3066,24 @@
             }
           } else if (detected === 'tree') {
             camStatus.textContent = '✊ 握拳 · 聚拢成树';
+            letterModal.classList.remove('open');
             closePhoto();
             if (state.mode !== 'tree') setMode('tree');
           } else if (detected === 'grab' && now - lastGrabAt > 1600) {
             lastGrabAt = now;
-            camStatus.textContent = '🤏/✌️ 抓取 · 放大回忆';
             if (state.mode !== 'scatter') setMode('scatter');
-            const nextIdx = state.activePhotoIndex === -1
-              ? Math.floor(Math.random() * state.photos.length)
-              : state.activePhotoIndex + 1;
-            openPhoto(nextIdx);
+            if (!state.hasShownLetterOnGrab) {
+              state.hasShownLetterOnGrab = true;
+              camStatus.textContent = '💌 首次抓取 · 拆开祝福信';
+              openLetter();
+            } else {
+              letterModal.classList.remove('open');
+              camStatus.textContent = '🤏/✌️ 抓取 · 放大回忆';
+              const nextIdx = state.activePhotoIndex === -1
+                ? Math.floor(Math.random() * state.photos.length)
+                : state.activePhotoIndex + 1;
+              openPhoto(nextIdx);
+            }
           }
         }
       }
