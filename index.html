@@ -2984,8 +2984,9 @@
       const camStatus = document.getElementById('camStatus');
       const btnCamera = document.getElementById('btnCamera');
       let camStream = null, camTimer = null, camRaf = null;
-      let stableGesture = '', gestureFrames = 0, lastGrabAt = 0;
+      let stableGesture = '', gestureStartAt = 0, gestureTriggered = false, lastGrabAt = 0;
       let mpHands = null, mpLoading = false, mpBusy = false, mpActive = false;
+      let bgSnapshot = null, bgCaptureFrames = 0;
 
       const HAND_CONNECTIONS = [
         [0,1],[1,2],[2,3],[3,4],
@@ -3026,8 +3027,8 @@
           hands.setOptions({
             maxNumHands: 1,
             modelComplexity: 0,
-            minDetectionConfidence: 0.7,
-            minTrackingConfidence: 0.65
+            minDetectionConfidence: 0.72,
+            minTrackingConfidence: 0.68
           });
           hands.onResults(onMediaPipeResults);
           mpHands = hands;
@@ -3038,60 +3039,75 @@
         }
       }
 
+      // Time-based stability debounce (immune to high-FPS 0.1s misfires!)
       function applyGestureAction(detected) {
-        if (!detected || detected === 'neutral') {
-          gestureFrames = 0;
-          stableGesture = '';
-          return;
-        }
-        if (detected === stableGesture) gestureFrames++;
-        else { stableGesture = detected; gestureFrames = 1; }
-
         const now = Date.now();
-        if (gestureFrames === 3) {
-          if (detected === 'scatter') {
-            if (letterModal.classList.contains('open')) {
-              camStatus.textContent = '🖐️ 张掌 · 收起信件';
-              letterModal.classList.remove('open');
-            } else if (state.activePhotoIndex !== -1) {
-              camStatus.textContent = '🖐️ 张掌 · 放回照片';
-              closePhoto();
-            } else {
-              camStatus.textContent = '🖐️ 张掌 · 散开星河';
-              if (state.mode !== 'scatter') setMode('scatter');
-            }
-          } else if (detected === 'tree') {
-            camStatus.textContent = '✊ 握拳 · 聚拢成树';
+        if (!detected || detected === 'neutral') {
+          stableGesture = '';
+          gestureStartAt = 0;
+          gestureTriggered = false;
+          return 0;
+        }
+        if (detected !== stableGesture) {
+          stableGesture = detected;
+          gestureStartAt = now;
+          gestureTriggered = false;
+          return 0;
+        }
+        // Require 500ms steady hold for grab, 380ms for scatter/tree
+        const holdMs = detected === 'grab' ? 500 : 380;
+        const progress = Math.min(1, (now - gestureStartAt) / holdMs);
+        if (progress < 1 || gestureTriggered) return progress;
+
+        if (detected === 'scatter') {
+          gestureTriggered = true;
+          if (letterModal.classList.contains('open')) {
+            camStatus.textContent = '🖐️ 张掌 · 收起信件';
             letterModal.classList.remove('open');
+          } else if (state.activePhotoIndex !== -1) {
+            camStatus.textContent = '🖐️ 张掌 · 放回照片';
             closePhoto();
-            if (state.mode !== 'tree') setMode('tree');
-          } else if (detected === 'grab' && now - lastGrabAt > 1500) {
-            lastGrabAt = now;
+          } else {
+            camStatus.textContent = '🖐️ 张掌 · 散开星河';
             if (state.mode !== 'scatter') setMode('scatter');
-            if (!state.hasShownLetterOnGrab) {
-              state.hasShownLetterOnGrab = true;
-              camStatus.textContent = '💌 首次抓取 · 拆开祝福信';
-              openLetter();
-            } else {
-              letterModal.classList.remove('open');
-              camStatus.textContent = '✌️/🤏 抓取 · 放大回忆';
-              const nextIdx = state.activePhotoIndex === -1
-                ? Math.floor(Math.random() * state.photos.length)
-                : state.activePhotoIndex + 1;
-              openPhoto(nextIdx);
-            }
+          }
+        } else if (detected === 'tree') {
+          gestureTriggered = true;
+          camStatus.textContent = '✊ 握拳 · 聚拢成树';
+          letterModal.classList.remove('open');
+          closePhoto();
+          if (state.mode !== 'tree') setMode('tree');
+        } else if (detected === 'grab' && now - lastGrabAt > 1800) {
+          // Only allow grab when tree is ALREADY scattered (matches Douyin flow & prevents accidental entry grabs!)
+          if (state.mode !== 'scatter') {
+            camStatus.textContent = '请先张掌散开星河再抓取';
+            return progress;
+          }
+          gestureTriggered = true;
+          lastGrabAt = now;
+          if (!state.hasShownLetterOnGrab) {
+            state.hasShownLetterOnGrab = true;
+            camStatus.textContent = '💌 首次抓取 · 拆开祝福信';
+            openLetter();
+          } else {
+            letterModal.classList.remove('open');
+            camStatus.textContent = '🤏 抓取 · 放大回忆';
+            const nextIdx = state.activePhotoIndex === -1
+              ? Math.floor(Math.random() * state.photos.length)
+              : state.activePhotoIndex + 1;
+            openPhoto(nextIdx);
           }
         }
+        return progress;
       }
 
       function onMediaPipeResults(results) {
         if (!state.cameraOn) return;
-        // First real result arrived: seamlessly switch off local fallback timer!
         if (!mpActive) {
           mpActive = true;
           clearInterval(camTimer);
           camTimer = null;
-          showToast('✨ 已升级为 AI 21点手部骨骼追踪（全画面自动过滤人脸）');
+          showToast('✨ 已升级为 AI 手部骨骼追踪：先🖐️张掌散开，再🤏拇指食指捏合抓取，✊握拳聚拢');
         }
         const cw = camOverlay.width, ch = camOverlay.height;
         camCtx.clearRect(0, 0, cw, ch);
@@ -3099,7 +3115,7 @@
         const list = results && results.multiHandLandmarks;
         if (!list || list.length === 0) {
           camStatus.textContent = 'AI骨骼就绪 · 请抬手';
-          gestureFrames = 0;
+          applyGestureAction('neutral');
           return;
         }
 
@@ -3131,16 +3147,22 @@
         const extCount = (indexExt ? 1 : 0) + (middleExt ? 1 : 0) + (ringExt ? 1 : 0) + (pinkyExt ? 1 : 0);
         const pinchRatio = dist(4, 8) / palmSize;
 
+        // Strict, unmistakable gesture classification:
+        // 1. Fist: all 4 fingers curled (extCount === 0)
+        // 2. Pinch/OK: thumb tip & index tip clearly touching (< 0.28) while middle+ring+pinky are open AND tree is scattered
+        // 3. Open Palm: all 4 fingers clearly open & thumb not pinching
         let detected = 'neutral';
         if (extCount === 0) {
           detected = 'tree';
-        } else if ((pinchRatio < 0.36 && (middleExt || ringExt)) || (indexExt && middleExt && !ringExt && !pinkyExt)) {
+        } else if (state.mode === 'scatter' && pinchRatio < 0.28 && middleExt && ringExt && pinkyExt) {
           detected = 'grab';
-        } else if (extCount >= 4 && pinchRatio >= 0.42) {
+        } else if (extCount >= 4 && pinchRatio >= 0.45) {
           detected = 'scatter';
         }
 
-        if (detected === 'neutral') camStatus.textContent = '👋 AI 骨骼追踪中';
+        if (detected === 'neutral') {
+          camStatus.textContent = state.mode === 'scatter' ? '可🤏捏合抓回忆 或 ✊握拳' : '可🖐️张掌散开 或 ✊握拳';
+        }
         applyGestureAction(detected);
       }
 
@@ -3154,25 +3176,30 @@
         if (state.cameraOn) camRaf = requestAnimationFrame(pumpMediaPipe);
       }
 
-      // Instant local hand-zone recognizer (0ms startup, avoids center face, zero false grab!)
-      // Right-lower zone: ✊ Fist (compact) vs 🖐️ Open Palm (spread)
-      // Upper-right gold target box: ☝️ Raise hand to touch -> Grab (1st: open letter, next: photos)
+      // Instant local hand-zone recognizer (background-calibrated so warm walls never misfire!)
       function analyzeLocalHandZone() {
         if (!state.cameraOn || mpActive || camVideo.readyState < 2) return;
         const w = 80, h = 60;
         workCtx.save(); workCtx.scale(-1, 1); workCtx.drawImage(camVideo, -w, 0, w, h); workCtx.restore();
         const data = workCtx.getImageData(0, 0, w, h).data;
 
-        // Zone A (Right-side hand zone): x 40..78, y 18..57 (avoids center face)
-        const rx0 = 40, rx1 = 78, ry0 = 18, ry1 = 57;
-        // Zone B (Top-right Gold Grab Target): x 54..78, y 3..18
-        const gx0 = 54, gx1 = 78, gy0 = 3, gy1 = 18;
+        // Capture initial background baseline on frame 3 so static beige walls/lights are ignored
+        if (!bgSnapshot) {
+          bgCaptureFrames++;
+          if (bgCaptureFrames >= 3) bgSnapshot = new Uint8ClampedArray(data);
+          return;
+        }
+
+        const rx0 = 40, rx1 = 78, ry0 = 20, ry1 = 57;
+        const gx0 = 56, gx1 = 78, gy0 = 3, gy1 = 18;
 
         let grabCount = 0;
         for (let y = gy0; y < gy1; y++) {
           for (let x = gx0; x < gx1; x++) {
             const idx = (y * w + x) * 4;
             const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+            const diff = Math.abs(r - bgSnapshot[idx]) + Math.abs(g - bgSnapshot[idx + 1]) + Math.abs(b - bgSnapshot[idx + 2]);
+            if (diff < 55) continue; // Ignore static background wall!
             const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
             const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
             if (r > 65 && g > 30 && b > 18 && cb >= 75 && cb <= 130 && cr >= 132 && cr <= 176) grabCount++;
@@ -3184,6 +3211,8 @@
           for (let x = rx0; x < rx1; x++) {
             const idx = (y * w + x) * 4;
             const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+            const diff = Math.abs(r - bgSnapshot[idx]) + Math.abs(g - bgSnapshot[idx + 1]) + Math.abs(b - bgSnapshot[idx + 2]);
+            if (diff < 45) continue; // Ignore static background!
             const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
             const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
             if (r > 65 && g > 30 && b > 18 && cb >= 75 && cb <= 130 && cr >= 132 && cr <= 176) {
@@ -3197,17 +3226,25 @@
         const cw = camOverlay.width, ch = camOverlay.height;
         camCtx.clearRect(0, 0, cw, ch);
 
-        // Draw Top-Right Gold Grab Target Box
-        const grabActive = grabCount > 52;
-        camCtx.fillStyle = grabActive ? 'rgba(253, 224, 71, 0.38)' : 'rgba(253, 224, 71, 0.12)';
-        camCtx.strokeStyle = grabActive ? '#fef08a' : 'rgba(253, 224, 71, 0.72)';
-        camCtx.lineWidth = grabActive ? 2 : 1.2;
+        const canGrab = state.mode === 'scatter';
+        const grabActive = canGrab && grabCount > 60;
+        let grabProg = 0;
+        if (grabActive) grabProg = applyGestureAction('grab');
+
+        // Draw Top-Right Gold Grab Target Box (dimmed until tree is scattered)
+        camCtx.fillStyle = grabActive ? 'rgba(253, 224, 71, 0.36)' : (canGrab ? 'rgba(253, 224, 71, 0.14)' : 'rgba(148, 163, 184, 0.08)');
+        camCtx.strokeStyle = grabActive ? '#fef08a' : (canGrab ? 'rgba(253, 224, 71, 0.75)' : 'rgba(148, 163, 184, 0.35)');
+        camCtx.lineWidth = grabActive ? 2 : 1.1;
         camCtx.fillRect(gx0 * 2, gy0 * 2, (gx1 - gx0) * 2, (gy1 - gy0) * 2);
         camCtx.strokeRect(gx0 * 2, gy0 * 2, (gx1 - gx0) * 2, (gy1 - gy0) * 2);
-        camCtx.fillStyle = '#fef08a';
+        if (grabProg > 0) {
+          camCtx.fillStyle = 'rgba(253, 224, 71, 0.65)';
+          camCtx.fillRect(gx0 * 2, gy1 * 2 - 4, (gx1 - gx0) * 2 * grabProg, 4);
+        }
+        camCtx.fillStyle = canGrab ? '#fef08a' : '#94a3b8';
         camCtx.font = 'bold 9px sans-serif';
         camCtx.textAlign = 'center';
-        camCtx.fillText('✨抓取', (gx0 + gx1), (gy0 + gy1) + 3);
+        camCtx.fillText(canGrab ? '✨抓取' : '先散开', (gx0 + gx1), (gy0 + gy1) + 3);
 
         // Draw Right-Lower Hand Zone Box
         camCtx.strokeStyle = 'rgba(255,255,255,0.42)';
@@ -3216,14 +3253,11 @@
         camCtx.strokeRect(rx0 * 2, ry0 * 2, (rx1 - rx0) * 2, (ry1 - ry0) * 2);
         camCtx.setLineDash([]);
 
-        if (grabActive) {
-          applyGestureAction('grab');
-          return;
-        }
+        if (grabActive) return;
 
-        if (count < 75) {
-          camStatus.textContent = '举手入右框(握拳/张掌)';
-          gestureFrames = 0;
+        if (count < 70) {
+          camStatus.textContent = canGrab ? '右框握拳/张掌 · 碰金框抓取' : '举手入右框(张掌散开)';
+          applyGestureAction('neutral');
           return;
         }
 
@@ -3239,22 +3273,19 @@
         camCtx.fillStyle = '#fde047';
         camCtx.beginPath(); camCtx.arc(cx, cy, 3, 0, Math.PI * 2); camCtx.fill();
 
-        const normRoiX = ((sumX / count) - rx0) / (rx1 - rx0) - 0.5;
-        state.velY = normRoiX * 0.042;
+        state.velY = (((sumX / count) - rx0) / (rx1 - rx0) - 0.5) * 0.042;
 
-        // Clean deadband: only Fist (>= 0.57) or Open Palm (< 0.50), NEVER misfires Grab!
         let detected = 'neutral';
-        if (fillRatio < 0.50) {
-          detected = 'scatter';
-        } else if (fillRatio >= 0.57) {
-          detected = 'tree';
-        }
+        if (fillRatio < 0.50) detected = 'scatter';
+        else if (fillRatio >= 0.58) detected = 'tree';
         applyGestureAction(detected);
       }
 
       function stopCamera() {
         state.cameraOn = false;
         mpActive = false;
+        bgSnapshot = null;
+        bgCaptureFrames = 0;
         btnCamera.classList.remove('active');
         camPanel.classList.remove('open');
         guideCard.style.display = '';
@@ -3282,14 +3313,14 @@
           camVideo.srcObject = camStream;
           state.cameraOn = true;
           mpActive = false;
+          bgSnapshot = null;
+          bgCaptureFrames = 0;
           btnCamera.classList.add('active');
           guideCard.style.display = 'none';
           camPanel.classList.add('open');
-          camStatus.textContent = '请举手入右侧虚线框';
+          camStatus.textContent = '校准背景中，请稍候...';
           updateStatusPill();
-          showToast('📷 手势已就绪：右框内✊握拳聚拢 / 🖐️张掌散开，举手碰右上角金色「✨抓取」框拆信/看照片');
-          // Start local face-proof hand-zone tracking IMMEDIATELY (0ms delay),
-          // and silently upgrade to MediaPipe 21-point skeleton in the background if reachable!
+          showToast('📷 请先🖐️张掌散开星河，再🤏捏合(或碰右上金框)拆信/抓照片');
           camTimer = setInterval(analyzeLocalHandZone, 110);
           tryUpgradeToMediaPipe();
         } catch (err) {
