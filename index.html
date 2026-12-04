@@ -2979,11 +2979,166 @@
       const camCtx = camOverlay.getContext('2d');
       const camStatus = document.getElementById('camStatus');
       const btnCamera = document.getElementById('btnCamera');
-      let camStream = null, camTimer = null, stableGesture = '', gestureFrames = 0, lastGrabAt = 0;
+      let camStream = null, camTimer = null, camRaf = null;
+      let stableGesture = '', gestureFrames = 0, lastGrabAt = 0;
+      let mpHands = null, mpLoading = false, mpBusy = false, useFallbackTracker = false;
+      let prevFrameLuma = null;
+
+      const HAND_CONNECTIONS = [
+        [0,1],[1,2],[2,3],[3,4],
+        [0,5],[5,6],[6,7],[7,8],
+        [5,9],[9,10],[10,11],[11,12],
+        [9,13],[13,14],[14,15],[15,16],
+        [13,17],[17,18],[18,19],[19,20],[0,17]
+      ];
 
       const workCanvas = document.createElement('canvas');
       workCanvas.width = 80; workCanvas.height = 60;
       const workCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+
+      function loadScriptOnce(url, timeoutMs) {
+        return new Promise((resolve, reject) => {
+          if (window.Hands) { resolve(); return; }
+          const s = document.createElement('script');
+          s.src = url;
+          s.crossOrigin = 'anonymous';
+          const timer = setTimeout(() => { s.remove(); reject(new Error('timeout')); }, timeoutMs || 7000);
+          s.onload = () => { clearTimeout(timer); resolve(); };
+          s.onerror = () => { clearTimeout(timer); s.remove(); reject(new Error('load_error')); };
+          document.head.appendChild(s);
+        });
+      }
+
+      async function initMediaPipeHands() {
+        if (mpHands) return mpHands;
+        if (mpLoading) return null;
+        mpLoading = true;
+        const base = 'https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240';
+        try {
+          await loadScriptOnce(base + '/hands.js', 7500);
+          if (!window.Hands) throw new Error('Hands missing');
+          const hands = new window.Hands({
+            locateFile: (file) => base + '/' + file
+          });
+          hands.setOptions({
+            maxNumHands: 1,
+            modelComplexity: 0,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.65
+          });
+          hands.onResults(onMediaPipeResults);
+          mpHands = hands;
+          mpLoading = false;
+          return mpHands;
+        } catch (err) {
+          mpLoading = false;
+          return null;
+        }
+      }
+
+      function applyGestureAction(detected) {
+        if (!detected || detected === 'neutral') {
+          gestureFrames = 0;
+          stableGesture = '';
+          return;
+        }
+        if (detected === stableGesture) gestureFrames++;
+        else { stableGesture = detected; gestureFrames = 1; }
+
+        const now = Date.now();
+        if (gestureFrames === 4) {
+          if (detected === 'scatter') {
+            if (state.activePhotoIndex !== -1) {
+              camStatus.textContent = '🖐️ 张掌 · 放回照片';
+              closePhoto();
+            } else {
+              camStatus.textContent = '🖐️ 张掌 · 散开星河';
+              if (state.mode !== 'scatter') setMode('scatter');
+            }
+          } else if (detected === 'tree') {
+            camStatus.textContent = '✊ 握拳 · 聚拢成树';
+            closePhoto();
+            if (state.mode !== 'tree') setMode('tree');
+          } else if (detected === 'grab' && now - lastGrabAt > 1600) {
+            lastGrabAt = now;
+            camStatus.textContent = '🤏/✌️ 抓取 · 放大回忆';
+            if (state.mode !== 'scatter') setMode('scatter');
+            const nextIdx = state.activePhotoIndex === -1
+              ? Math.floor(Math.random() * state.photos.length)
+              : state.activePhotoIndex + 1;
+            openPhoto(nextIdx);
+          }
+        }
+      }
+
+      function onMediaPipeResults(results) {
+        if (!state.cameraOn) return;
+        const cw = camOverlay.width, ch = camOverlay.height;
+        camCtx.clearRect(0, 0, cw, ch);
+
+        const list = results && results.multiHandLandmarks;
+        if (!list || list.length === 0) {
+          camStatus.textContent = '请抬手入镜（已过滤人脸）';
+          gestureFrames = 0;
+          return;
+        }
+
+        const lm = list[0];
+        // Draw mirrored 21-point hand skeleton (matches scaleX(-1) video)
+        camCtx.strokeStyle = THEMES[state.theme].accent;
+        camCtx.lineWidth = 1.8;
+        for (let i = 0; i < HAND_CONNECTIONS.length; i++) {
+          const [a, b] = HAND_CONNECTIONS[i];
+          camCtx.beginPath();
+          camCtx.moveTo((1 - lm[a].x) * cw, lm[a].y * ch);
+          camCtx.lineTo((1 - lm[b].x) * cw, lm[b].y * ch);
+          camCtx.stroke();
+        }
+        camCtx.fillStyle = '#fde047';
+        for (let i = 0; i < lm.length; i++) {
+          camCtx.beginPath();
+          camCtx.arc((1 - lm[i].x) * cw, lm[i].y * ch, i === 4 || i === 8 ? 3.2 : 2.1, 0, Math.PI * 2);
+          camCtx.fill();
+        }
+
+        // Smooth rotation by hand wrist/palm horizontal position
+        const palmX = 1 - lm[9].x;
+        state.velY = (palmX - 0.5) * 0.045;
+
+        // Rotation-invariant finger extension & pinch math
+        const dist = (i, j) => Math.hypot(lm[i].x - lm[j].x, lm[i].y - lm[j].y);
+        const palmSize = Math.max(0.05, dist(0, 9));
+        const indexExt = dist(8, 0) > dist(6, 0) * 1.15;
+        const middleExt = dist(12, 0) > dist(10, 0) * 1.15;
+        const ringExt = dist(16, 0) > dist(14, 0) * 1.15;
+        const pinkyExt = dist(20, 0) > dist(18, 0) * 1.15;
+        const extCount = (indexExt ? 1 : 0) + (middleExt ? 1 : 0) + (ringExt ? 1 : 0) + (pinkyExt ? 1 : 0);
+        const pinchRatio = dist(4, 8) / palmSize;
+
+        let detected = 'neutral';
+        if (extCount === 0) {
+          detected = 'tree'; // ✊ 握拳
+        } else if ((pinchRatio < 0.36 && (middleExt || ringExt)) || (indexExt && middleExt && !ringExt && !pinkyExt)) {
+          detected = 'grab'; // 🤏 拇指食指捏合 或 ✌️ 比耶
+        } else if (extCount >= 4 && pinchRatio >= 0.42) {
+          detected = 'scatter'; // 🖐️ 五指张开
+        }
+
+        if (detected === 'neutral') {
+          camStatus.textContent = '👋 已识别手部骨骼';
+        }
+        applyGestureAction(detected);
+      }
+
+      async function pumpMediaPipe() {
+        if (!state.cameraOn || useFallbackTracker) return;
+        if (mpHands && !mpBusy && camVideo.readyState >= 2) {
+          mpBusy = true;
+          try { await mpHands.send({ image: camVideo }); } catch (e) {}
+          mpBusy = false;
+        }
+        camRaf = requestAnimationFrame(pumpMediaPipe);
+      }
 
       function stopCamera() {
         state.cameraOn = false;
@@ -2991,7 +3146,9 @@
         camPanel.classList.remove('open');
         guideCard.style.display = '';
         clearInterval(camTimer);
+        if (camRaf) { cancelAnimationFrame(camRaf); camRaf = null; }
         if (camStream) { camStream.getTracks().forEach(t => t.stop()); camStream = null; }
+        prevFrameLuma = null;
         updateStatusPill();
       }
 
@@ -3014,132 +3171,74 @@
           btnCamera.classList.add('active');
           guideCard.style.display = 'none';
           camPanel.classList.add('open');
-          camStatus.textContent = '请抬手面向镜头';
+          camStatus.textContent = '加载手部骨骼模型中...';
           updateStatusPill();
-          showToast('📷 手势已开启：🖐️张掌散开 · ✊握拳聚拢 · ✌️比耶/🤏捏合抓照片');
-          camTimer = setInterval(analyzeHandFrame, 100);
+
+          const hands = await initMediaPipeHands();
+          if (!state.cameraOn) return;
+          if (hands) {
+            useFallbackTracker = false;
+            camStatus.textContent = 'AI 骨骼已就绪，请抬手';
+            showToast('📷 AI 手部骨骼追踪已开启（自动忽略人脸）：🖐️张掌 · ✊握拳 · 🤏捏合/✌️比耶');
+            pumpMediaPipe();
+          } else {
+            // Graceful fallback: motion-filtered right-side hand zone (ignores static face!)
+            useFallbackTracker = true;
+            camStatus.textContent = '离线模式：请举手到右侧框';
+            showToast('📷 已切换离线手势模式：请将手举到画面右侧感应框内操作');
+            camTimer = setInterval(analyzeFallbackHandZone, 120);
+          }
         } catch (err) {
           showToast('未获取到摄像头权限，请在浏览器设置中允许相机或使用底部按钮');
         }
       }
 
-      function analyzeHandFrame() {
+      // Offline fallback (only used if MediaPipe CDN is unreachable):
+      // Restricts detection to right-side ROI box + requires motion so static face is never triggered!
+      function analyzeFallbackHandZone() {
         if (!state.cameraOn || camVideo.readyState < 2) return;
         const w = 80, h = 60;
         workCtx.save(); workCtx.scale(-1, 1); workCtx.drawImage(camVideo, -w, 0, w, h); workCtx.restore();
         const data = workCtx.getImageData(0, 0, w, h).data;
-        const mask = new Uint8Array(w * h);
+        const luma = new Uint8Array(w * h);
+        let motionCount = 0, skinCount = 0, minX = w, maxX = 0, minY = h, maxY = 0;
 
-        let count = 0, sumX = 0, sumY = 0, minX = w, maxX = 0, minY = h, maxY = 0;
-        for (let y = 2; y < h - 2; y++) {
-          for (let x = 2; x < w - 2; x++) {
-            const idx = (y * w + x) * 4;
+        // Right-side hand ROI box (x: 42..76, y: 8..54) avoids center face
+        const rx0 = 42, rx1 = 76, ry0 = 8, ry1 = 54;
+        for (let y = ry0; y < ry1; y++) {
+          for (let x = rx0; x < rx1; x++) {
+            const p = y * w + x;
+            const idx = p * 4;
             const r = data[idx], g = data[idx + 1], b = data[idx + 2];
+            const yL = (r * 77 + g * 150 + b * 29) >> 8;
+            luma[p] = yL;
+            if (prevFrameLuma && Math.abs(yL - prevFrameLuma[p]) > 18) motionCount++;
             const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
             const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
             if (r > 65 && g > 30 && b > 18 && cb >= 75 && cb <= 130 && cr >= 132 && cr <= 176) {
-              mask[y * w + x] = 1;
-              count++; sumX += x; sumY += y;
+              skinCount++;
               if (x < minX) minX = x; if (x > maxX) maxX = x;
               if (y < minY) minY = y; if (y > maxY) maxY = y;
             }
           }
         }
+        prevFrameLuma = luma;
 
         camCtx.clearRect(0, 0, camOverlay.width, camOverlay.height);
-        if (count < 85) { camStatus.textContent = '请抬手面向镜头'; gestureFrames = 0; return; }
+        camCtx.strokeStyle = 'rgba(255,255,255,0.45)';
+        camCtx.setLineDash([4, 3]);
+        camCtx.strokeRect(rx0 * 2, ry0 * 2, (rx1 - rx0) * 2, (ry1 - ry0) * 2);
+        camCtx.setLineDash([]);
 
-        const bw = Math.max(1, maxX - minX);
-        const bh = Math.max(1, maxY - minY);
-        const cx = (sumX / count) * 2;
-        const cy = (sumY / count) * 2;
-        const areaRatio = count / (w * h);
-        const fillRatio = count / (bw * bh);
-        const aspect = bh / bw;
-
-        // Scan horizontal slices in the upper half of the hand to count separated fingers
-        let maxSegments = 0;
-        const tipDots = [];
-        const scanRows = [
-          Math.floor(minY + bh * 0.18),
-          Math.floor(minY + bh * 0.28),
-          Math.floor(minY + bh * 0.38)
-        ];
-        for (let rIdx = 0; rIdx < scanRows.length; rIdx++) {
-          const sy = Math.min(h - 3, Math.max(2, scanRows[rIdx]));
-          let segs = 0, inSeg = false, segStart = 0;
-          for (let x = minX; x <= maxX; x++) {
-            const on = mask[sy * w + x] === 1;
-            if (on && !inSeg) { inSeg = true; segStart = x; }
-            else if (!on && inSeg) {
-              inSeg = false;
-              if (x - segStart >= 2) {
-                segs++;
-                if (rIdx === 1) tipDots.push({ x: (segStart + x), y: sy * 2 });
-              }
-            }
-          }
-          if (inSeg && (maxX - segStart >= 2)) {
-            segs++;
-            if (rIdx === 1) tipDots.push({ x: (segStart + maxX), y: sy * 2 });
-          }
-          if (segs > maxSegments) maxSegments = segs;
+        if (skinCount < 70 || (motionCount < 18 && !stableGesture)) {
+          camStatus.textContent = '请将手移入右侧虚线框';
+          gestureFrames = 0;
+          return;
         }
-
-        // Draw live tracking frame, centroid & detected finger markers
-        camCtx.strokeStyle = THEMES[state.theme].accent;
-        camCtx.lineWidth = 1.5;
-        camCtx.strokeRect(minX * 2, minY * 2, bw * 2, bh * 2);
-        camCtx.fillStyle = '#fde047';
-        camCtx.beginPath(); camCtx.arc(cx, cy, 3.2, 0, Math.PI * 2); camCtx.fill();
-        camCtx.fillStyle = '#ffffff';
-        for (let i = 0; i < tipDots.length; i++) {
-          camCtx.beginPath(); camCtx.arc(tipDots[i].x, tipDots[i].y, 2.6, 0, Math.PI * 2); camCtx.fill();
-        }
-
-        // Smooth hand X controls 3D rotation
-        state.velY = ((cx / camOverlay.width) - 0.5) * 0.042;
-
-        // Classify 3 distinct hand gestures reliably:
-        // 1. Grab photo: V-sign (2 separated fingers) OR tall pointing/pinch (aspect > 1.38) OR hand close (area > 0.19)
-        // 2. Open palm: 3+ separated fingers OR wide spread with low fill (< 0.54)
-        // 3. Fist: compact solid silhouette (high fill >= 0.54, <= 1 finger gap)
-        let detected = 'tree';
-        if (maxSegments >= 3 || (fillRatio < 0.53 && aspect < 1.35 && areaRatio <= 0.19)) {
-          detected = 'scatter';
-        } else if (maxSegments === 2 || aspect > 1.38 || areaRatio > 0.19) {
-          detected = 'grab';
-        } else {
-          detected = 'tree';
-        }
-
-        if (detected === stableGesture) gestureFrames++;
-        else { stableGesture = detected; gestureFrames = 1; }
-
-        const now = Date.now();
-        if (gestureFrames === 3) {
-          if (detected === 'scatter') {
-            if (state.activePhotoIndex !== -1) {
-              camStatus.textContent = '🖐️ 张掌 · 放回照片';
-              closePhoto();
-            } else {
-              camStatus.textContent = '🖐️ 张掌 · 散开星河';
-              if (state.mode !== 'scatter') setMode('scatter');
-            }
-          } else if (detected === 'tree') {
-            camStatus.textContent = '✊ 握拳 · 聚拢成树';
-            closePhoto();
-            if (state.mode !== 'tree') setMode('tree');
-          } else if (detected === 'grab' && now - lastGrabAt > 1400) {
-            lastGrabAt = now;
-            camStatus.textContent = '✌️/🤏 抓取 · 放大回忆';
-            if (state.mode !== 'scatter') setMode('scatter');
-            const nextIdx = state.activePhotoIndex === -1
-              ? Math.floor(Math.random() * state.photos.length)
-              : state.activePhotoIndex + 1;
-            openPhoto(nextIdx);
-          }
-        }
+        const bw = Math.max(1, maxX - minX), bh = Math.max(1, maxY - minY);
+        const fill = skinCount / (bw * bh);
+        const detected = fill < 0.50 ? 'scatter' : 'tree';
+        applyGestureAction(detected);
       }
 
       btnCamera.addEventListener('click', () => { if (state.cameraOn) stopCamera(); else startCamera(); });
